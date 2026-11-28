@@ -5,7 +5,7 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -143,6 +143,50 @@ fn font_desc_from_profile(profile: &TerminalProfile, bold: bool, italic: bool) -
 }
 
 /// Translate GDK key press events into VT/xterm byte sequences according to active emulation profile
+fn key_modifier_param(shift: bool, alt: bool, ctrl: bool) -> u8 {
+    1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl)
+}
+
+fn modified_key(prefix: &str, final_byte: char, modifier: u8) -> Vec<u8> {
+    if modifier == 1 {
+        format!("{prefix}{final_byte}").into_bytes()
+    } else {
+        format!("\x1b[1;{modifier}{final_byte}").into_bytes()
+    }
+}
+
+fn modified_tilde(number: u8, modifier: u8) -> Vec<u8> {
+    if modifier == 1 {
+        format!("\x1b[{number}~").into_bytes()
+    } else {
+        format!("\x1b[{number};{modifier}~").into_bytes()
+    }
+}
+
+fn is_special_key(keyval: gdk::Key) -> bool {
+    matches!(keyval,
+        gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::BackSpace
+        | gdk::Key::Tab | gdk::Key::ISO_Left_Tab | gdk::Key::Escape
+        | gdk::Key::Up | gdk::Key::Down | gdk::Key::Right | gdk::Key::Left
+        | gdk::Key::Home | gdk::Key::End | gdk::Key::Insert | gdk::Key::Delete
+        | gdk::Key::Page_Up | gdk::Key::Page_Down
+        | gdk::Key::KP_Up | gdk::Key::KP_Down | gdk::Key::KP_Right | gdk::Key::KP_Left
+        | gdk::Key::KP_Home | gdk::Key::KP_End | gdk::Key::KP_Insert | gdk::Key::KP_Delete
+        | gdk::Key::KP_Page_Up | gdk::Key::KP_Page_Down | gdk::Key::KP_Begin
+        | gdk::Key::F1 | gdk::Key::F2 | gdk::Key::F3 | gdk::Key::F4
+        | gdk::Key::F5 | gdk::Key::F6 | gdk::Key::F7 | gdk::Key::F8
+        | gdk::Key::F9 | gdk::Key::F10 | gdk::Key::F11 | gdk::Key::F12)
+}
+
+fn is_keypad_key(keyval: gdk::Key) -> bool {
+    matches!(keyval,
+        gdk::Key::KP_0 | gdk::Key::KP_1 | gdk::Key::KP_2 | gdk::Key::KP_3
+        | gdk::Key::KP_4 | gdk::Key::KP_5 | gdk::Key::KP_6 | gdk::Key::KP_7
+        | gdk::Key::KP_8 | gdk::Key::KP_9 | gdk::Key::KP_Decimal
+        | gdk::Key::KP_Divide | gdk::Key::KP_Multiply | gdk::Key::KP_Subtract
+        | gdk::Key::KP_Add | gdk::Key::KP_Equal | gdk::Key::KP_Separator)
+}
+
 fn encode_key_event(
     keyval: gdk::Key,
     state: gdk::ModifierType,
@@ -152,6 +196,35 @@ fn encode_key_event(
     let alt = state.contains(gdk::ModifierType::ALT_MASK);
     let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
     let app_cursor = emu.application_cursor_keys;
+    let modifier = key_modifier_param(shift, alt, ctrl);
+
+    // DECKPAM changes the numeric keypad independently of cursor-key mode.
+    if emu.application_keypad {
+        let keypad_final = match keyval {
+            gdk::Key::KP_0 | gdk::Key::KP_Insert => Some('p'),
+            gdk::Key::KP_1 | gdk::Key::KP_End => Some('q'),
+            gdk::Key::KP_2 | gdk::Key::KP_Down => Some('r'),
+            gdk::Key::KP_3 | gdk::Key::KP_Page_Down => Some('s'),
+            gdk::Key::KP_4 | gdk::Key::KP_Left => Some('t'),
+            gdk::Key::KP_5 | gdk::Key::KP_Begin => Some('u'),
+            gdk::Key::KP_6 | gdk::Key::KP_Right => Some('v'),
+            gdk::Key::KP_7 | gdk::Key::KP_Home => Some('w'),
+            gdk::Key::KP_8 | gdk::Key::KP_Up => Some('x'),
+            gdk::Key::KP_9 | gdk::Key::KP_Page_Up => Some('y'),
+            gdk::Key::KP_Decimal | gdk::Key::KP_Delete => Some('n'),
+            gdk::Key::KP_Divide => Some('o'),
+            gdk::Key::KP_Multiply => Some('j'),
+            gdk::Key::KP_Subtract => Some('m'),
+            gdk::Key::KP_Add => Some('k'),
+            gdk::Key::KP_Separator => Some('l'),
+            gdk::Key::KP_Enter => Some('M'),
+            gdk::Key::KP_Equal => Some('X'),
+            _ => None,
+        };
+        if let Some(final_byte) = keypad_final {
+            return Some(modified_key("\x1bO", final_byte, modifier));
+        }
+    }
 
     let mut seq: Vec<u8> = match keyval {
         gdk::Key::Return | gdk::Key::KP_Enter => {
@@ -177,69 +250,39 @@ fn encode_key_event(
         }
         gdk::Key::Escape => vec![0x1b],
         gdk::Key::Up | gdk::Key::KP_Up => {
-            if app_cursor {
-                b"\x1bOA".to_vec()
-            } else {
-                b"\x1b[A".to_vec()
-            }
+            modified_key(if app_cursor { "\x1bO" } else { "\x1b[" }, 'A', modifier)
         }
         gdk::Key::Down | gdk::Key::KP_Down => {
-            if app_cursor {
-                b"\x1bOB".to_vec()
-            } else {
-                b"\x1b[B".to_vec()
-            }
+            modified_key(if app_cursor { "\x1bO" } else { "\x1b[" }, 'B', modifier)
         }
         gdk::Key::Right | gdk::Key::KP_Right => {
-            if app_cursor {
-                b"\x1bOC".to_vec()
-            } else {
-                b"\x1b[C".to_vec()
-            }
+            modified_key(if app_cursor { "\x1bO" } else { "\x1b[" }, 'C', modifier)
         }
         gdk::Key::Left | gdk::Key::KP_Left => {
-            if app_cursor {
-                b"\x1bOD".to_vec()
-            } else {
-                b"\x1b[D".to_vec()
-            }
+            modified_key(if app_cursor { "\x1bO" } else { "\x1b[" }, 'D', modifier)
         }
         gdk::Key::Home | gdk::Key::KP_Home => {
-            if app_cursor {
-                b"\x1bOH".to_vec()
-            } else {
-                b"\x1b[H".to_vec()
-            }
+            modified_key(if app_cursor { "\x1bO" } else { "\x1b[" }, 'H', modifier)
         }
         gdk::Key::End | gdk::Key::KP_End => {
-            if app_cursor {
-                b"\x1bOF".to_vec()
-            } else {
-                b"\x1b[F".to_vec()
-            }
+            modified_key(if app_cursor { "\x1bO" } else { "\x1b[" }, 'F', modifier)
         }
-        gdk::Key::Insert | gdk::Key::KP_Insert => b"\x1b[2~".to_vec(),
-        gdk::Key::Delete | gdk::Key::KP_Delete => b"\x1b[3~".to_vec(),
-        gdk::Key::Page_Up | gdk::Key::KP_Page_Up => b"\x1b[5~".to_vec(),
-        gdk::Key::Page_Down | gdk::Key::KP_Page_Down => b"\x1b[6~".to_vec(),
-        gdk::Key::F1 => {
-            if matches!(emu.profile.emulation, EmulationType::Vt100) {
-                b"\x1bOP".to_vec()
-            } else {
-                b"\x1bOP".to_vec()
-            }
-        }
-        gdk::Key::F2 => b"\x1bOQ".to_vec(),
-        gdk::Key::F3 => b"\x1bOR".to_vec(),
-        gdk::Key::F4 => b"\x1bOS".to_vec(),
-        gdk::Key::F5 => b"\x1b[15~".to_vec(),
-        gdk::Key::F6 => b"\x1b[17~".to_vec(),
-        gdk::Key::F7 => b"\x1b[18~".to_vec(),
-        gdk::Key::F8 => b"\x1b[19~".to_vec(),
-        gdk::Key::F9 => b"\x1b[20~".to_vec(),
-        gdk::Key::F10 => b"\x1b[21~".to_vec(),
-        gdk::Key::F11 => b"\x1b[23~".to_vec(),
-        gdk::Key::F12 => b"\x1b[24~".to_vec(),
+        gdk::Key::Insert | gdk::Key::KP_Insert => modified_tilde(2, modifier),
+        gdk::Key::Delete | gdk::Key::KP_Delete => modified_tilde(3, modifier),
+        gdk::Key::Page_Up | gdk::Key::KP_Page_Up => modified_tilde(5, modifier),
+        gdk::Key::Page_Down | gdk::Key::KP_Page_Down => modified_tilde(6, modifier),
+        gdk::Key::F1 => modified_key("\x1bO", 'P', modifier),
+        gdk::Key::F2 => modified_key("\x1bO", 'Q', modifier),
+        gdk::Key::F3 => modified_key("\x1bO", 'R', modifier),
+        gdk::Key::F4 => modified_key("\x1bO", 'S', modifier),
+        gdk::Key::F5 => modified_tilde(15, modifier),
+        gdk::Key::F6 => modified_tilde(17, modifier),
+        gdk::Key::F7 => modified_tilde(18, modifier),
+        gdk::Key::F8 => modified_tilde(19, modifier),
+        gdk::Key::F9 => modified_tilde(20, modifier),
+        gdk::Key::F10 => modified_tilde(21, modifier),
+        gdk::Key::F11 => modified_tilde(23, modifier),
+        gdk::Key::F12 => modified_tilde(24, modifier),
         _ => {
             if let Some(ch) = keyval.to_unicode() {
                 if ctrl {
@@ -249,10 +292,10 @@ fn encode_key_event(
                     } else {
                         match ch {
                             ' ' | '@' | '2' => vec![0x00],
-                            '[' | '3' => vec![0x1b],
-                            '\\' | '4' => vec![0x1c],
-                            ']' | '5' => vec![0x1d],
-                            '^' | '6' => vec![0x1e],
+                            '[' | '{' | '3' => vec![0x1b],
+                            '\\' | '|' | '4' => vec![0x1c],
+                            ']' | '}' | '5' => vec![0x1d],
+                            '^' | '~' | '6' => vec![0x1e],
                             '_' | '/' | '7' => vec![0x1f],
                             '?' | '8' => vec![0x7f],
                             _ => {
@@ -271,7 +314,17 @@ fn encode_key_event(
         }
     };
 
-    if alt && !seq.is_empty() {
+    let has_xterm_modifier = matches!(keyval,
+        gdk::Key::Up | gdk::Key::Down | gdk::Key::Right | gdk::Key::Left
+        | gdk::Key::Home | gdk::Key::End | gdk::Key::Insert | gdk::Key::Delete
+        | gdk::Key::Page_Up | gdk::Key::Page_Down
+        | gdk::Key::KP_Up | gdk::Key::KP_Down | gdk::Key::KP_Right | gdk::Key::KP_Left
+        | gdk::Key::KP_Home | gdk::Key::KP_End | gdk::Key::KP_Insert | gdk::Key::KP_Delete
+        | gdk::Key::KP_Page_Up | gdk::Key::KP_Page_Down
+        | gdk::Key::F1 | gdk::Key::F2 | gdk::Key::F3 | gdk::Key::F4
+        | gdk::Key::F5 | gdk::Key::F6 | gdk::Key::F7 | gdk::Key::F8
+        | gdk::Key::F9 | gdk::Key::F10 | gdk::Key::F11 | gdk::Key::F12);
+    if alt && !seq.is_empty() && !has_xterm_modifier {
         let mut prefixed = Vec::with_capacity(seq.len() + 1);
         prefixed.push(0x1b);
         prefixed.extend_from_slice(&seq);
@@ -279,6 +332,53 @@ fn encode_key_event(
     }
 
     Some(seq)
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn modified_navigation_and_function_keys() {
+        let emu = TerminalEmulator::new(80, 24, TerminalProfile::default());
+        let cases = [
+            (gdk::Key::Left, gdk::ModifierType::CONTROL_MASK, b"\x1b[1;5D".as_slice()),
+            (gdk::Key::Up, gdk::ModifierType::SHIFT_MASK, b"\x1b[1;2A"),
+            (gdk::Key::F5, gdk::ModifierType::SHIFT_MASK, b"\x1b[15;2~"),
+            (gdk::Key::Delete, gdk::ModifierType::ALT_MASK, b"\x1b[3;3~"),
+        ];
+        for (key, state, expected) in cases {
+            assert_eq!(encode_key_event(key, state, &emu).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn application_keypad_and_cursor_modes() {
+        let mut emu = TerminalEmulator::new(80, 24, TerminalProfile::default());
+        assert_eq!(encode_key_event(gdk::Key::KP_Enter, gdk::ModifierType::empty(), &emu).as_deref(), Some(b"\r".as_slice()));
+        emu.process_bytes(b"\x1b=");
+        assert_eq!(encode_key_event(gdk::Key::KP_Enter, gdk::ModifierType::empty(), &emu).as_deref(), Some(b"\x1bOM".as_slice()));
+        assert_eq!(encode_key_event(gdk::Key::KP_1, gdk::ModifierType::empty(), &emu).as_deref(), Some(b"\x1bOq".as_slice()));
+        assert_eq!(encode_key_event(gdk::Key::KP_End, gdk::ModifierType::empty(), &emu).as_deref(), Some(b"\x1bOq".as_slice()));
+        emu.process_bytes(b"\x1b[?1h");
+        assert_eq!(encode_key_event(gdk::Key::Left, gdk::ModifierType::empty(), &emu).as_deref(), Some(b"\x1bOD".as_slice()));
+        assert_eq!(encode_key_event(gdk::Key::Left, gdk::ModifierType::CONTROL_MASK, &emu).as_deref(), Some(b"\x1b[1;5D".as_slice()));
+        emu.process_bytes(b"\x1b>");
+        assert_eq!(encode_key_event(gdk::Key::KP_Enter, gdk::ModifierType::empty(), &emu).as_deref(), Some(b"\r".as_slice()));
+    }
+
+    #[test]
+    fn shifted_control_punctuation() {
+        let emu = TerminalEmulator::new(80, 24, TerminalProfile::default());
+        for (key, expected) in [
+            (gdk::Key::braceleft, 0x1b),
+            (gdk::Key::bar, 0x1c),
+            (gdk::Key::braceright, 0x1d),
+            (gdk::Key::asciitilde, 0x1e),
+        ] {
+            assert_eq!(encode_key_event(key, gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK, &emu), Some(vec![expected]));
+        }
+    }
 }
 
 /// Set local clipboard text on X11/Wayland (both CLIPBOARD and/or PRIMARY selection)
@@ -1178,6 +1278,25 @@ pub fn create_new_tab(app_state: &Rc<RefCell<AppState>>, profile_override: Optio
     // Keyboard input controller
     {
         let key_controller = gtk4::EventControllerKey::new();
+        key_controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let im_key_controller = gtk4::EventControllerKey::new();
+        let im_context = gtk4::IMMulticontext::new();
+        im_context.set_use_preedit(false);
+        im_key_controller.set_im_context(Some(&im_context));
+        let preedit_active = Rc::new(Cell::new(false));
+        let preedit_start = preedit_active.clone();
+        im_context.connect_preedit_start(move |_| preedit_start.set(true));
+        let preedit_end = preedit_active.clone();
+        im_context.connect_preedit_end(move |_| preedit_end.set(false));
+        let tab_commit = session.clone();
+        im_context.connect_commit(move |_, text| {
+            let mut tab = tab_commit.borrow_mut();
+            let _ = tab.pty.write_all(text.as_bytes());
+            if tab.emulator.display_offset != 0 {
+                tab.emulator.display_offset = 0;
+                tab.drawing_area.queue_draw();
+            }
+        });
         let tab_key = session.clone();
         let state_key = app_state.clone();
         key_controller.connect_key_pressed(move |_, keyval, _keycode, modifier| {
@@ -1275,6 +1394,14 @@ pub fn create_new_tab(app_state: &Rc<RefCell<AppState>>, profile_override: Optio
                 }
             }
 
+            // Let GTK compose printable text. Capture control and special keys first,
+            // so an input method cannot turn keypad or shortcut presses into text.
+            if !ctrl && !alt && (preedit_active.get()
+                || (!is_special_key(keyval)
+                    && !(tab_key.borrow().emulator.application_keypad && is_keypad_key(keyval)))) {
+                return glib::Propagation::Proceed;
+            }
+
             let mut tab = tab_key.borrow_mut();
             if let Some(bytes) = encode_key_event(keyval, modifier, &tab.emulator) {
                 let _ = tab.pty.write_all(&bytes);
@@ -1288,6 +1415,20 @@ pub fn create_new_tab(app_state: &Rc<RefCell<AppState>>, profile_override: Optio
             glib::Propagation::Proceed
         });
         drawing_area.add_controller(key_controller);
+        let tab_im_fallback = session.clone();
+        im_key_controller.connect_key_pressed(move |_, keyval, _, modifier| {
+            let mut tab = tab_im_fallback.borrow_mut();
+            if let Some(bytes) = encode_key_event(keyval, modifier, &tab.emulator) {
+                let _ = tab.pty.write_all(&bytes);
+                if tab.emulator.display_offset != 0 {
+                    tab.emulator.display_offset = 0;
+                    tab.drawing_area.queue_draw();
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        drawing_area.add_controller(im_key_controller);
     }
 
     // Mouse Click + Drag selection & Middle-click PRIMARY paste
