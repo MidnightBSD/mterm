@@ -283,6 +283,7 @@ pub struct TerminalEmulator {
     pub charset_g1_line_drawing: bool,
     pub active_charset_g1: bool,
 
+    primary_margins: (usize, usize),
     saved_cursor_primary: SavedCursor,
     saved_cursor_alt: SavedCursor,
     tab_stops: Vec<bool>,
@@ -341,6 +342,7 @@ impl TerminalEmulator {
             charset_g0_line_drawing: false,
             charset_g1_line_drawing: false,
             active_charset_g1: false,
+            primary_margins: (0, rows - 1),
             saved_cursor_primary: SavedCursor::default(),
             saved_cursor_alt: SavedCursor::default(),
             tab_stops,
@@ -626,6 +628,7 @@ impl TerminalEmulator {
         self.rows = new_rows;
         self.scroll_top = 0;
         self.scroll_bottom = new_rows - 1;
+        self.primary_margins = (0, new_rows - 1);
         self.cursor_row = self.cursor_row.min(new_rows - 1);
         self.cursor_col = self.cursor_col.min(new_cols - 1);
         self.pending_wrap = false;
@@ -744,28 +747,32 @@ impl TerminalEmulator {
     }
 
     fn enter_alt_screen(&mut self, save_cursor: bool) {
+        if self.alt_screen_active {
+            return;
+        }
         if save_cursor {
             self.saved_cursor_primary = self.capture_cursor();
         }
-        if !self.alt_screen_active {
-            std::mem::swap(&mut self.grid, &mut self.alt_grid);
-            let blank = CellAttrs::default();
-            for row in &mut self.grid {
-                row.clear(blank);
-            }
-            self.alt_screen_active = true;
-            self.display_offset = 0;
+        self.primary_margins = (self.scroll_top, self.scroll_bottom);
+        std::mem::swap(&mut self.grid, &mut self.alt_grid);
+        let blank = CellAttrs::default();
+        for row in &mut self.grid {
+            row.clear(blank);
         }
+        self.alt_screen_active = true;
+        self.display_offset = 0;
     }
 
     fn exit_alt_screen(&mut self, restore_cursor: bool) {
-        if self.alt_screen_active {
-            std::mem::swap(&mut self.grid, &mut self.alt_grid);
-            self.alt_screen_active = false;
+        if !self.alt_screen_active {
+            return;
         }
+        std::mem::swap(&mut self.grid, &mut self.alt_grid);
+        self.alt_screen_active = false;
+        self.display_offset = 0;
+        (self.scroll_top, self.scroll_bottom) = self.primary_margins;
         if restore_cursor {
-            let saved = self.saved_cursor_primary;
-            self.restore_cursor(saved);
+            self.restore_cursor(self.saved_cursor_primary);
         }
     }
 
@@ -1364,6 +1371,12 @@ impl TerminalEmulator {
             return;
         }
 
+        // Keyboard protocol resets (CSI < u, CSI > 4 m) share final bytes
+        // with cursor restore and SGR. Only dispatch plain CSI commands here.
+        if !intermediates.is_empty() {
+            return;
+        }
+
         match action {
             'A' => {
                 // CUU - Cursor Up
@@ -1914,6 +1927,31 @@ mod tests {
         assert_eq!(term.grid[0].cells[1].ch, '┌');
         assert_eq!(term.grid[0].cells[2].ch, '─');
         assert_eq!(term.grid[0].cells[3].ch, '┐');
+    }
+
+    #[test]
+    fn inline_tui_cleanup_keeps_the_prompt_on_the_cleared_line() {
+        let mut term = TerminalEmulator::new(20, 4, TerminalProfile::default());
+        term.process_bytes(b"history\r\n$ claude\r\n\x1b7menu\r\nstatus");
+        // Clear the inline UI, pop keyboard modes, then reset scrolling margins.
+        term.process_bytes(b"\r\x1b[2K\x1b[>4m\x1b[<u\x1b[?25h\x1b7\x1b[r\x1b8$ ");
+        assert_eq!((term.cursor_row, term.cursor_col), (3, 2));
+        assert_eq!(term.grid[2].cells[0].ch, 'm');
+        assert_eq!(term.grid[3].cells[0].ch, '$');
+        assert_eq!(term.current_attrs, CellAttrs::default());
+    }
+
+    #[test]
+    fn fullscreen_cleanup_does_not_rewind_the_shell_cursor() {
+        let mut term = TerminalEmulator::new(20, 4, TerminalProfile::default());
+        term.process_bytes(b"history\r\n$ codex\r\n\x1b[?1049h\x1b[2;3r\x1b[Hmenu");
+        term.process_bytes(b"\x1b[?1049h\x1b[<1u\x1b[?1049l\x1b[<u");
+        term.process_bytes(b"done\r\n\x1b[?1049l$ ");
+        assert_eq!((term.cursor_row, term.cursor_col), (3, 2));
+        assert_eq!(term.grid[0].cells[0].ch, 'h');
+        assert_eq!(term.grid[2].cells[0].ch, 'd');
+        assert_eq!(term.grid[3].cells[0].ch, '$');
+        assert_eq!((term.scroll_top, term.scroll_bottom), (0, 3));
     }
 
     #[test]
